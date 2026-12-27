@@ -1,0 +1,49 @@
+name: Go live announcer
+
+on:
+  schedule:
+    - cron: "2-59/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: What to do
+        type: choice
+        default: check keys
+        options:
+          - check keys
+          - real test post
+          - normal
+
+permissions:
+  contents: write
+
+concurrency:
+  group: announcer
+
+jobs:
+  announce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: pip install --break-system-packages -q requests requests-oauthlib cryptography
+      - run: python3 announce.py
+        env:
+          MODE: ${{ inputs.mode }}
+          TWITCH_CLIENT_ID: ${{ secrets.TWITCH_CLIENT_ID }}
+          TWITCH_CLIENT_SECRET: ${{ secrets.TWITCH_CLIENT_SECRET }}
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          X_API_KEY: ${{ secrets.X_API_KEY }}
+          X_API_SECRET: ${{ secrets.X_API_SECRET }}
+          X_ACCESS_TOKEN: ${{ secrets.X_ACCESS_TOKEN }}
+          X_ACCESS_SECRET: ${{ secrets.X_ACCESS_SECRET }}
+      - name: Remember what was posted
+        if: always()
+        run: |
+          git config user.name "go-live-bot"
+          git config user.email "go-live-bot@users.noreply.github.com"
+          git add state.json
+          git diff --cached --quiet && exit 0
+          git commit -qm "Update state"
+          for i in 1 2 3; do git pull -q --rebase && git push -q && exit 0; sleep 3; done
+          exit 1
