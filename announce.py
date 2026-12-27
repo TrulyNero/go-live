@@ -15,7 +15,7 @@ TWITCH_NAME = "trulynero"
 # with a link and 1.5 cents without. To go back to the cheaper one, replace
 # https://twitch.tv/trulynero below with: Link in bio
 # The date and time stay in so X doesn't reject the post as a duplicate of an old one.
-X_TEXT = "I'm LIVE right now! 🔴 https://twitch.tv/trulynero ({date})"
+X_TEXT = "I'm LIVE right now! 🔴 https://twitch.tv/trulynero"
 TIMEZONE = "America/Toronto"
 COOLDOWN_HOURS = 3    # a dropped and restarted stream won't be announced twice
 MAX_LATE_HOURS = 2    # don't announce a stream that started longer ago than this
