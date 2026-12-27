@@ -8,7 +8,6 @@ from zoneinfo import ZoneInfo
 
 import requests
 from cryptography.fernet import Fernet, InvalidToken
-from requests_oauthlib import OAuth1
 
 # ---------- Things you can edit ----------
 TWITCH_NAME = "trulynero"
@@ -47,7 +46,7 @@ def call(name, method, url, **kw):
         return body
     err = body.get("error") if isinstance(body, dict) else None
     msg = (err.get("message") if isinstance(err, dict) else None) or \
-          (body.get("detail") or body.get("message") or body.get("title") or "no details"
+          (body.get("error_description") or body.get("detail") or body.get("message") or body.get("title") or "no details"
            if isinstance(body, dict) else "no details")
     raise ApiError(f"{name}: error {r.status_code}: {msg}", r.status_code >= 500)
 
@@ -57,6 +56,30 @@ def secret(name):
     if not value:
         raise ApiError(f"The GitHub secret {name} is missing or empty")
     return value
+
+
+# ---------- Saved tokens ----------
+# Renewed tokens are stored encrypted in state.json. Only the matching GitHub
+# Secret unlocks them, and pasting a new secret starts fresh from that one.
+def locker(name):
+    key = hashlib.sha256(secret(name).encode()).digest()
+    return Fernet(base64.urlsafe_b64encode(key))
+
+
+def load_token(state, name, prefix):
+    saved = state.get(f"{prefix}_token_encrypted")
+    if saved:
+        try:
+            return locker(name).decrypt(saved.encode()).decode()
+        except InvalidToken:
+            state.pop(f"{prefix}_token_encrypted")
+            state.pop(f"{prefix}_renewed_at", None)
+    return secret(name)
+
+
+def save_token(state, name, prefix, token):
+    state[f"{prefix}_token_encrypted"] = locker(name).encrypt(token.encode()).decode()
+    state[f"{prefix}_renewed_at"] = time.time()
 
 
 # ---------- Twitch ----------
@@ -81,21 +104,8 @@ def ig_host(token):
     return "https://graph.instagram.com" if old_style(token) else "https://graph.facebook.com/v26.0"
 
 
-def locker():
-    # The renewed token is saved encrypted; only the IG_TOKEN secret unlocks it.
-    key = hashlib.sha256(secret("IG_TOKEN").encode()).digest()
-    return Fernet(base64.urlsafe_b64encode(key))
-
-
 def ig_token(state):
-    saved = state.get("ig_token_encrypted")
-    if saved:
-        try:
-            return locker().decrypt(saved.encode()).decode()
-        except InvalidToken:   # you pasted a new IG_TOKEN, so start from that one
-            state.pop("ig_token_encrypted")
-            state.pop("ig_renewed_at", None)
-    return secret("IG_TOKEN")
+    return load_token(state, "IG_TOKEN", "ig")
 
 
 def renew_ig_token(state):
@@ -111,8 +121,7 @@ def renew_ig_token(state):
         return
     new = call("Instagram token renewal", "GET", f"{ig_host(token)}/refresh_access_token",
                params={"grant_type": "ig_refresh_token", "access_token": token})
-    state["ig_token_encrypted"] = locker().encrypt(new["access_token"].encode()).decode()
-    state["ig_renewed_at"] = time.time()
+    save_token(state, "IG_TOKEN", "ig", new["access_token"])
     print("Instagram token renewed")
 
 
@@ -157,9 +166,25 @@ def post_instagram(state):
 
 
 # ---------- X ----------
-def x_auth():
-    return OAuth1(secret("X_API_KEY"), secret("X_API_SECRET"),
-                  secret("X_ACCESS_TOKEN"), secret("X_ACCESS_SECRET"))
+def x_auth(state):
+    """Signs in to X. Each refresh token works once, so the new one is always saved."""
+    old = load_token(state, "X_REFRESH_TOKEN", "x")
+    try:
+        new = call("X sign-in", "POST", "https://api.x.com/2/oauth2/token",
+                   auth=(secret("X_CLIENT_ID"), secret("X_CLIENT_SECRET")),
+                   data={"grant_type": "refresh_token", "refresh_token": old})
+    except ApiError as e:
+        e.maybe_posted = False
+        raise
+    save_token(state, "X_REFRESH_TOKEN", "x", new.get("refresh_token") or old)
+    return {"Authorization": f"Bearer {new['access_token']}"}
+
+
+def keep_x_alive(state):
+    """Renews weekly so the sign-in doesn't lapse during a break from streaming."""
+    if time.time() - state.get("x_renewed_at", 0) > 7 * 86400:
+        x_auth(state)
+        print("X sign-in renewed")
 
 
 def x_text(game):
@@ -169,8 +194,8 @@ def x_text(game):
     return X_TEXT.format(game=game, date=f"{now:%b} {now.day}, {now.hour % 12 or 12}:{now:%M %p}")
 
 
-def post_x(game):
-    call("X post", "POST", "https://api.x.com/2/tweets", auth=x_auth(),
+def post_x(state, game):
+    call("X post", "POST", "https://api.x.com/2/tweets", headers=x_auth(state),
          json={"text": x_text(game)})
 
 
@@ -184,7 +209,7 @@ def check_keys(state):
         "Twitch": twitch,
         "Instagram": lambda: "connected to @" + ig_account(ig_token(state))[1],
         "X": lambda: "connected to @" + call("X account", "GET", "https://api.x.com/2/users/me",
-                                             auth=x_auth())["data"]["username"],
+                                             headers=x_auth(state))["data"]["username"],
     }
     ok = True
     for name, test in tests.items():
@@ -211,7 +236,7 @@ def announce(state, stream):
             state["announced_at"] = now
     ok = True
     for name, post in (("instagram", lambda: post_instagram(state)),
-                       ("x", lambda: post_x(stream.get("game_name")))):
+                       ("x", lambda: post_x(state, stream.get("game_name")))):
         if name in state["done"]:
             continue
         try:
@@ -239,15 +264,18 @@ def main():
         if mode == "check keys":
             ok = check_keys(state)
         elif mode == "real test post":
-            test = {"done": [], "tries": {}, "stream_id": "test",
-                    "ig_token_encrypted": state.get("ig_token_encrypted")}
-            ok = announce(test, {"id": "test", "game_name": "a test stream"})
-        else:
+            test = {**state, "done": [], "tries": {}, "stream_id": "test"}
             try:
-                renew_ig_token(state)
-            except ApiError as e:
-                ok = False
-                print(f"FAIL  {e}")
+                ok = announce(test, {"id": "test", "game_name": "a test stream"})
+            finally:   # X has issued a new token, so keep it
+                state.update({k: v for k, v in test.items() if k.startswith("x_")})
+        else:
+            for renew in (renew_ig_token, keep_x_alive):
+                try:
+                    renew(state)
+                except ApiError as e:
+                    ok = False
+                    print(f"FAIL  {e}")
             stream = get_stream()
             if stream:
                 ok = announce(state, stream) and ok
